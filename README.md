@@ -8,4 +8,3 @@ cargo test
 ```
 
 - 사용법과 기초 개념: [docs/explain/asm-lab-guide.md](docs/explain/asm-lab-guide.md)
-- `web/index.html`: 처음에 만든 브라우저판 (같은 기능의 HTML 버전, 참고용)
