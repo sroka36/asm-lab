@@ -42,8 +42,11 @@ fn write_config(name: &str, v: &str) {
     }
 }
 
-/// 처음 쓰는 작업 폴더: 문서\ASM LAB
+/// 처음 쓰는 작업 폴더: 프로그램(asm-lab.exe)이 있는 폴더의 workspace
 pub fn default_dir() -> PathBuf {
+    if let Some(d) = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("workspace"))) {
+        return d;
+    }
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
     let docs = home.join("Documents");
     if docs.is_dir() { docs.join("ASM LAB") } else { home.join("ASM LAB") }
@@ -146,6 +149,62 @@ pub fn check_name(name: &str) -> Result<String, String> {
         return Err("이름이 점으로 끝나면 안 됩니다".into());
     }
     Ok(if is_source(Path::new(n)) { n.to_string() } else { format!("{n}.asm") })
+}
+
+/// 파일이나 폴더를 휴지통으로 옮긴다 (Windows). 다른 운영체제에서는 바로 지운다.
+pub fn trash(p: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::ffi::OsStrExt;
+        #[repr(C)]
+        #[allow(non_snake_case)]
+        struct ShFileOpW {
+            hwnd: *mut c_void,
+            wFunc: u32,
+            pFrom: *const u16,
+            pTo: *const u16,
+            fFlags: u16,
+            fAnyOperationsAborted: i32,
+            hNameMappings: *mut c_void,
+            lpszProgressTitle: *const u16,
+        }
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn SHFileOperationW(op: *mut ShFileOpW) -> i32;
+        }
+        const FO_DELETE: u32 = 3;
+        // 되돌리기 가능(휴지통) · 확인 창 없음(앱에서 이미 물음) · 진행 창 없음 · 오류 창 없음
+        const FLAGS: u16 = 0x0040 | 0x0010 | 0x0004 | 0x0400;
+        let abs = std::path::absolute(p).map_err(|e| e.to_string())?;
+        // 경로는 끝에 0 이 두 개 있어야 한다 (여러 경로 목록 형식)
+        let mut from: Vec<u16> = abs.as_os_str().encode_wide().collect();
+        from.extend([0, 0]);
+        let mut op = ShFileOpW {
+            hwnd: std::ptr::null_mut(),
+            wFunc: FO_DELETE,
+            pFrom: from.as_ptr(),
+            pTo: std::ptr::null(),
+            fFlags: FLAGS,
+            fAnyOperationsAborted: 0,
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: std::ptr::null(),
+        };
+        // SAFETY: op 와 from 은 호출이 끝날 때까지 살아 있고, from 은 0 두 개로 끝난다
+        let r = unsafe { SHFileOperationW(&mut op) };
+        if r != 0 || op.fAnyOperationsAborted != 0 {
+            return Err(format!("휴지통으로 옮기지 못했습니다 (오류 코드 0x{r:X})"));
+        }
+        if p.exists() {
+            return Err("휴지통으로 옮기지 못했습니다".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let r = if p.is_dir() { std::fs::remove_dir_all(p) } else { std::fs::remove_file(p) };
+        r.map_err(|e| e.to_string())
+    }
 }
 
 /// 탐색기에서 폴더를 열거나 (select 가 참이면) 파일을 골라 보여 준다

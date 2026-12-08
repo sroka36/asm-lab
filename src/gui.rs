@@ -672,6 +672,8 @@ impl App {
                     }
                     "dirty" => a.code.push_str("; 고침"),
                     "new" => a.ws_new_file(None),
+                    "help" => a.tab = Tab::Help,
+                    "delete" => a.ws_delete(a.ws.join(arg)),
                     "renameto" => {
                         a.ws_buf = arg.into();
                         a.finish_rename();
@@ -729,9 +731,8 @@ impl App {
                     msg += &format!(" ({n})");
                 }
                 self.notes = vec![Note { kind: Kind::Ok, line: None, text: msg }];
-                // 데이터가 있으면 .data 를, 없으면 스택을 보여 준다
-                self.mem_jump = Some(if d > 0 { Sec::Data.base() } else { self.cpu.r[4] });
-                self.follow_esp = d == 0;
+                // ESP 따라가기가 켜져 있거나 데이터가 없으면 스택을, 아니면 .data 를 보여 준다
+                self.mem_jump = Some(if self.follow_esp || d == 0 { self.cpu.r[4] } else { Sec::Data.base() });
                 self.last_esp = self.cpu.r[4];
                 self.prog = Some(p);
                 self.reported = false;
@@ -1252,20 +1253,70 @@ impl App {
         self.ws_scanned = Some(Instant::now());
     }
 
-    /// 다른 파일로 옮기기 전에 지금 파일의 고친 내용을 저장해 둔다. 저장하지 못하면 false
+    /// 다른 파일로 옮기기 전: 지금 파일을 고쳤으면 저장할지 묻는다. 취소하면 false
     fn keep_current(&mut self) -> bool {
-        if let Some(p) = self.file.clone()
-            && self.code != self.saved_code
-        {
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if let Err(e) = std::fs::write(&p, &self.code) {
-                self.note(Kind::Err, None, format!("{name} 을(를) 저장하지 못해서 다른 파일을 열지 않았습니다: {e}"));
-                return false;
-            }
-            self.saved_code = self.code.clone();
-            self.note(Kind::Info, None, format!("{name} 의 고친 내용을 저장해 두었습니다."));
+        let Some(p) = self.file.clone() else { return true };
+        if self.code == self.saved_code {
+            return true;
         }
-        true
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let ans = ask(
+            rfd::MessageDialog::new()
+                .set_title(APP_NAME)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!("{name} 을(를) 고친 뒤 저장하지 않았습니다.\n\n예: 저장하고 넘어가기\n아니요: 저장하지 않고 넘어가기 (고친 내용은 출력 탭의 '이전 코드로 되돌리기' 버튼으로 다시 불러올 수 있습니다)\n취소: 그대로 있기"))
+                .set_buttons(rfd::MessageButtons::YesNoCancel),
+            rfd::MessageDialogResult::No,
+        );
+        match ans {
+            rfd::MessageDialogResult::Yes => match std::fs::write(&p, &self.code) {
+                Ok(()) => {
+                    self.saved_code = self.code.clone();
+                    self.note(Kind::Ok, None, format!("{name} 을(를) 저장했습니다."));
+                    true
+                }
+                Err(e) => {
+                    self.note(Kind::Err, None, format!("{name} 을(를) 저장하지 못해서 그대로 있습니다: {e}"));
+                    false
+                }
+            },
+            rfd::MessageDialogResult::No => true,
+            _ => false,
+        }
+    }
+
+    /// 파일이나 폴더를 지울지 묻고 휴지통으로 옮긴다
+    fn ws_delete(&mut self, p: PathBuf) {
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let what = if p.is_dir() { format!("{name} 폴더와 그 안의 파일을 모두") } else { format!("{name} 을(를)") };
+        let ans = ask(
+            rfd::MessageDialog::new()
+                .set_title(APP_NAME)
+                .set_level(rfd::MessageLevel::Warning)
+                .set_description(format!("{what} 휴지통으로 옮길까요?\n\n휴지통에서 다시 꺼낼 수 있습니다."))
+                .set_buttons(rfd::MessageButtons::YesNo),
+            rfd::MessageDialogResult::Yes,
+        );
+        if ans != rfd::MessageDialogResult::Yes {
+            return;
+        }
+        match workspace::trash(&p) {
+            Ok(()) => {
+                // 지금 열린 파일(또는 그 파일이 든 폴더)을 지웠으면 제목 없는 코드로 남겨 둔다
+                if self.file.as_ref().is_some_and(|f| f.starts_with(&p)) {
+                    self.file = None;
+                    workspace::store_last_file(None);
+                    self.note(Kind::Info, None, format!("{name} 을(를) 휴지통으로 옮겼습니다. 열려 있던 내용은 편집기에 '제목 없음'으로 남아 있습니다."));
+                } else {
+                    self.note(Kind::Info, None, format!("{name} 을(를) 휴지통으로 옮겼습니다."));
+                }
+                if self.ws_rename.as_ref().is_some_and(|f| f.starts_with(&p)) {
+                    self.ws_rename = None;
+                }
+                self.ws_rescan();
+            }
+            Err(e) => self.note(Kind::Err, None, format!("{name} 을(를) 지우지 못했습니다: {e}")),
+        }
     }
 
     fn ws_open(&mut self, p: PathBuf) {
@@ -1638,6 +1689,16 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, col: Color32, enabled: bool, p: Pa
     resp
 }
 
+/// 물어보는 창. 디버그 빌드의 화면 확인 실행(ASMLAB_SHOT)에서는 창을 띄우지 않고 `auto` 로 답한다.
+fn ask(d: rfd::MessageDialog, auto: rfd::MessageDialogResult) -> rfd::MessageDialogResult {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("ASMLAB_SHOT").is_some() {
+        return auto;
+    }
+    let _ = auto;
+    d.show()
+}
+
 /// 작은 아이콘 버튼 (정해진 자리에)
 fn small_button(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, icon: Icon, col: Color32, p: Pal) -> Response {
     let resp = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
@@ -1657,6 +1718,7 @@ enum WsAct {
     Open(PathBuf),
     New(Option<PathBuf>),
     Rename(PathBuf),
+    Delete(PathBuf),
     Reveal(PathBuf, bool),
     Rescan,
     Choose,
@@ -2121,6 +2183,10 @@ impl App {
                         if ui.button("탐색기에서 열기").clicked() {
                             act = Some(WsAct::Reveal(e.path.clone(), false));
                         }
+                        ui.separator();
+                        if ui.button("삭제 (휴지통으로)").clicked() {
+                            act = Some(WsAct::Delete(e.path.clone()));
+                        }
                     });
                 } else {
                     if resp.clicked() {
@@ -2135,6 +2201,10 @@ impl App {
                         }
                         if ui.button("탐색기에서 보기").clicked() {
                             act = Some(WsAct::Reveal(e.path.clone(), true));
+                        }
+                        ui.separator();
+                        if ui.button("삭제 (휴지통으로)").clicked() {
+                            act = Some(WsAct::Delete(e.path.clone()));
                         }
                     });
                 }
@@ -2171,6 +2241,7 @@ impl App {
             Some(WsAct::Open(f)) => self.ws_open(f),
             Some(WsAct::New(d)) => self.ws_new_file(d),
             Some(WsAct::Rename(f)) => self.start_rename(f),
+            Some(WsAct::Delete(f)) => self.ws_delete(f),
             Some(WsAct::Reveal(f, sel)) => workspace::reveal(&f, sel),
             Some(WsAct::Rescan) => self.ws_rescan(),
             Some(WsAct::Choose) => self.ws_choose(),
@@ -3328,7 +3399,12 @@ impl App {
                     self.follow_esp = false;
                 }
                 tool_sep(ui, p);
-                ui.checkbox(&mut self.follow_esp, "ESP 따라가기");
+                let r = ui.checkbox(&mut self.follow_esp, "ESP 따라가기").on_hover_text("켜 두면 실행하면서 ESP 가 바뀔 때마다 메모리 창이 스택 꼭대기로 따라갑니다");
+                if r.changed() && self.follow_esp {
+                    // 켜는 순간 바로 지금 ESP 로 옮긴다
+                    self.last_esp = self.cpu.r[4];
+                    self.mem_jump = Some(self.cpu.r[4]);
+                }
                 let (r, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                 icons::paint(ui.painter(), r.shrink(2.0), Icon::Help, p.weak);
                 resp.on_hover_ui(|ui| {
@@ -3644,6 +3720,7 @@ impl App {
             self.code = c;
             self.saved_code = self.code.clone();
             self.file = None;
+            workspace::store_last_file(None);
             self.compile();
         }
     }
@@ -3675,15 +3752,51 @@ fn help(ui: &mut egui::Ui, p: Pal) {
             ui.label(RichText::new(t).strong().size(15.0));
             ui.add_space(2.0);
         };
-        let table = |ui: &mut egui::Ui, id: &str, rows: &[(&str, &str, &str)]| {
-            egui::Grid::new(id).num_columns(3).spacing(vec2(14.0, 4.0)).striped(true).show(ui, |ui| {
-                for (a, b, c) in rows {
-                    ui.label(mono(*a, 13.0).color(p.kw));
-                    ui.add(egui::Label::new(*b).wrap());
-                    ui.label(mono(*c, 12.5).color(p.weak));
-                    ui.end_row();
+        // 3칸 표. egui Grid 는 줄바꿈 칸의 폭을 이전 화면에서 가져와 처음에 아주 좁게 굳어 버리므로,
+        // 칸 폭을 글자 길이로 직접 정한다: 왼쪽·오른쪽은 가장 긴 글자만큼, 가운데는 남은 폭 전부.
+        let table = |ui: &mut egui::Ui, _id: &str, rows: &[(&str, &str, &str)]| {
+            let gap = 14.0;
+            let width = |t: &str, size: f32| ui.painter().layout_no_wrap(t.to_string(), FontId::monospace(size), p.text).size().x;
+            let w1 = rows.iter().map(|r| width(r.0, 13.0)).fold(0.0, f32::max).min(220.0);
+            let has3 = rows.iter().any(|r| !r.2.is_empty());
+            let w3 = if has3 { rows.iter().map(|r| width(r.2, 12.5)).fold(0.0, f32::max).min(260.0) } else { 0.0 };
+            let total = ui.available_width() - 8.0;
+            let w2 = (total - w1 - w3 - gap * if has3 { 2.0 } else { 1.0 }).max(160.0);
+            let saved = ui.spacing().item_spacing;
+            for (i, (a, b, c)) in rows.iter().enumerate() {
+                let bg = ui.painter().add(Shape::Noop);
+                let row = ui
+                    .horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.add_space(4.0);
+                        let col = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                            ui.allocate_ui_with_layout(vec2(w, 0.0), egui::Layout::top_down(Align::Min), |ui| {
+                                ui.set_width(w);
+                                add(ui);
+                            });
+                        };
+                        col(ui, w1, &mut |ui| {
+                            ui.add_space(4.5);
+                            ui.add(egui::Label::new(mono(*a, 13.0).color(p.kw)).wrap());
+                        });
+                        col(ui, w2, &mut |ui| {
+                            ui.add(egui::Label::new(*b).wrap());
+                        });
+                        if has3 {
+                            col(ui, w3, &mut |ui| {
+                                ui.add_space(4.5);
+                                ui.add(egui::Label::new(mono(*c, 12.5).color(p.weak)).wrap());
+                            });
+                        }
+                    })
+                    .response
+                    .rect;
+                if i % 2 == 1 {
+                    ui.painter().set(bg, Shape::rect_filled(row.expand2(vec2(0.0, 2.0)), 0.0, p.gutter));
                 }
-            });
+                ui.add_space(4.0);
+            }
+            ui.spacing_mut().item_spacing = saved;
         };
         head(ui, "메모리 지도");
         table(
