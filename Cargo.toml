@@ -1,0 +1,20 @@
+[package]
+name = "asm-lab"
+version = "0.1.0"
+edition = "2024"
+description = "ASM LAB — x86 32비트 어셈블리를 작성·컴파일하고 한 단계씩 실행하며 레지스터와 메모리를 보는 학습용 데스크톱 앱"
+license = "MIT"
+
+[dependencies]
+# GUI: wgpu 대신 OpenGL(glow) 렌더러만 써서 가볍게
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "accesskit"] }
+# 파일 열기/저장 대화상자 (Windows 기본 대화상자)
+rfd = { version = "0.18", default-features = false }
+# 디버그 빌드에서 화면을 PNG로 저장해 모양을 확인할 때만 쓴다
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
