@@ -7,6 +7,7 @@ mod examples;
 mod gui;
 mod hints;
 mod icons;
+mod workspace;
 
 fn main() {
     if let Err(e) = gui::run() {

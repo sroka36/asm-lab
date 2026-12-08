@@ -18,6 +18,9 @@ pub enum Icon {
     StepBack,
     Restart,
     Help,
+    File,
+    NewFile,
+    Refresh,
 }
 
 /// 24칸 좌표계 → 화면 좌표
@@ -128,6 +131,22 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, col: Color32) {
             p.push((12.0, 14.0));
             g.line(&mut o, &p);
             g.dot(&mut o, 12.0, 17.3, 1.3);
+        }
+        Icon::File => {
+            g.closed(&mut o, &[(5.5, 3.0), (14.0, 3.0), (18.5, 7.5), (18.5, 21.0), (5.5, 21.0)]);
+            g.line(&mut o, &[(14.0, 3.0), (14.0, 7.5), (18.5, 7.5)]);
+        }
+        Icon::NewFile => {
+            g.line(&mut o, &[(13.0, 21.0), (4.5, 21.0), (4.5, 3.0), (13.0, 3.0), (17.5, 7.5), (17.5, 12.0)]);
+            g.line(&mut o, &[(13.0, 3.0), (13.0, 7.5), (17.5, 7.5)]);
+            g.line(&mut o, &[(18.0, 14.5), (18.0, 22.0)]);
+            g.line(&mut o, &[(14.25, 18.25), (21.75, 18.25)]);
+        }
+        Icon::Refresh => {
+            let a0 = -PI * 0.35;
+            g.line(&mut o, &arc(12.0, 12.0, 7.5, a0, a0 + PI * 1.6));
+            let (x, y) = (12.0 + 7.5 * a0.cos(), 12.0 + 7.5 * a0.sin());
+            g.line(&mut o, &head(x, y, a0.sin(), -a0.cos(), 3.8));
         }
     }
     painter.extend(o);

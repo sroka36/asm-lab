@@ -5,6 +5,7 @@ use crate::hints;
 use crate::cpu::{Cpu, State};
 use crate::examples::{EXAMPLES, HELP};
 use crate::icons::{self, Icon};
+use crate::workspace;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Key, Margin, Modifiers, Rect, Response, RichText, Sense, Shape, Stroke, TextFormat, Theme,
     pos2,
@@ -502,6 +503,16 @@ pub struct App {
     seen_out: usize,
     undo_code: Option<String>,
     last_edit: Option<Instant>,
+    /// 작업 폴더와 그 안의 파일 목록
+    ws: PathBuf,
+    ws_files: Vec<workspace::Entry>,
+    ws_show: bool,
+    ws_scanned: Option<Instant>,
+    /// 이름을 바꾸고 있는 파일
+    ws_rename: Option<PathBuf>,
+    ws_buf: String,
+    ws_first: bool,
+    ws_err: Option<String>,
     title: String,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     shot: Option<PathBuf>,
@@ -518,10 +529,17 @@ impl App {
         let saved = last_path().and_then(|p| std::fs::read_to_string(p).ok()).filter(|s| !s.trim().is_empty());
         #[cfg(debug_assertions)]
         let saved = if std::env::var_os("ASMLAB_DEMO").is_some() { None } else { saved };
+        // 마지막에 열어 둔 파일이 있으면 다시 연다 (고치던 내용은 last.asm 에 있다)
+        let last_file = workspace::load_last_file();
+        #[cfg(debug_assertions)]
+        let last_file = if std::env::var_os("ASMLAB_DEMO").is_some() { None } else { last_file };
+        let file_text = last_file.as_ref().and_then(|p| std::fs::read(p).ok()).map(|b| String::from_utf8_lossy(&b).replace("\r\n", "\n"));
+        let last_file = if file_text.is_some() { last_file } else { None };
+        let saved = saved.or_else(|| file_text.clone());
         let demo = saved.is_none();
         let mut a = App {
             code: saved.unwrap_or_else(|| EXAMPLES[2].code.to_string()),
-            file: None,
+            file: last_file,
             saved_code: String::new(),
             prog: None,
             cpu: Cpu::new(),
@@ -572,6 +590,14 @@ impl App {
             seen_out: 0,
             undo_code: None,
             last_edit: None,
+            ws: workspace::load_dir(),
+            ws_files: Vec::new(),
+            ws_show: true,
+            ws_scanned: None,
+            ws_rename: None,
+            ws_buf: String::new(),
+            ws_first: false,
+            ws_err: None,
             title: String::new(),
             #[cfg(debug_assertions)]
             shot: std::env::var_os("ASMLAB_SHOT").map(PathBuf::from),
@@ -579,7 +605,8 @@ impl App {
             shot: None,
             frames: 0,
         };
-        a.saved_code = a.code.clone();
+        a.saved_code = file_text.unwrap_or_else(|| a.code.clone());
+        a.ws_rescan();
         if a.compile() && demo {
             // 처음 켰을 때: 예제 3을 함수 안까지 실행해 두어 스택이 보이게
             for _ in 0..8 {
@@ -637,6 +664,18 @@ impl App {
                         }
                     }
                     "edit" => a.begin_edit(EditT::Reg(0)),
+                    "open" => a.ws_open(a.ws.join(arg)),
+                    "rename" => {
+                        if let Some(f) = a.file.clone() {
+                            a.start_rename(f);
+                        }
+                    }
+                    "dirty" => a.code.push_str("; 고침"),
+                    "new" => a.ws_new_file(None),
+                    "renameto" => {
+                        a.ws_buf = arg.into();
+                        a.finish_rename();
+                    }
                     "ac" => {
                         // 마지막 줄 끝에 글자를 넣고 자동완성 목록을 띄운다
                         a.code.push_str(&format!("\n    {arg}"));
@@ -895,6 +934,7 @@ impl App {
             EditT::Stk(a) => format!("0x{:08X}", self.cpu.peek32(a)),
         };
         self.edit = Some(t);
+        self.ws_rename = None;
         self.edit_buf = v;
         self.edit_new = true;
         self.edit_err = None;
@@ -1152,6 +1192,7 @@ impl App {
         let old = std::mem::replace(&mut self.code, code);
         let was_example = EXAMPLES.iter().any(|e| e.code == old);
         self.file = file;
+        workspace::store_last_file(self.file.as_deref());
         self.saved_code = self.code.clone();
         self.bp.clear();
         self.tab = Tab::Src;
@@ -1165,8 +1206,11 @@ impl App {
     }
 
     fn open_file(&mut self) {
-        if let Some(p) = rfd::FileDialog::new().add_filter("어셈블리 소스", &["asm", "s", "nasm", "inc", "txt"]).pick_file() {
-            self.open_path(p);
+        let dir = self.file.as_ref().and_then(|f| f.parent()).map(|d| d.to_path_buf()).unwrap_or_else(|| self.ws.clone());
+        if let Some(p) = rfd::FileDialog::new().add_filter("어셈블리 소스", workspace::EXTS).set_directory(dir).pick_file() {
+            if self.keep_current() {
+                self.open_path(p);
+            }
         }
     }
 
@@ -1183,16 +1227,125 @@ impl App {
     fn save_file(&mut self, ask: bool) {
         let path = match (&self.file, ask) {
             (Some(p), false) => Some(p.clone()),
-            _ => rfd::FileDialog::new().add_filter("어셈블리 소스", &["asm"]).set_file_name("program.asm").save_file(),
+            _ => {
+                let dir = self.file.as_ref().and_then(|f| f.parent()).map(|d| d.to_path_buf()).unwrap_or_else(|| self.ws.clone());
+                let name = self.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "program.asm".into());
+                rfd::FileDialog::new().add_filter("어셈블리 소스", &["asm"]).set_directory(dir).set_file_name(name).save_file()
+            }
         };
         let Some(p) = path else { return };
         match std::fs::write(&p, &self.code) {
             Ok(()) => {
                 self.saved_code = self.code.clone();
                 self.note(Kind::Ok, None, format!("{} 에 저장했습니다.", p.display()));
+                workspace::store_last_file(Some(&p));
                 self.file = Some(p);
+                self.ws_rescan();
             }
             Err(e) => self.note(Kind::Err, None, format!("저장하지 못했습니다: {e}")),
+        }
+    }
+
+    // ── 작업 폴더 ──
+    fn ws_rescan(&mut self) {
+        self.ws_files = workspace::scan(&self.ws);
+        self.ws_scanned = Some(Instant::now());
+    }
+
+    /// 다른 파일로 옮기기 전에 지금 파일의 고친 내용을 저장해 둔다. 저장하지 못하면 false
+    fn keep_current(&mut self) -> bool {
+        if let Some(p) = self.file.clone()
+            && self.code != self.saved_code
+        {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Err(e) = std::fs::write(&p, &self.code) {
+                self.note(Kind::Err, None, format!("{name} 을(를) 저장하지 못해서 다른 파일을 열지 않았습니다: {e}"));
+                return false;
+            }
+            self.saved_code = self.code.clone();
+            self.note(Kind::Info, None, format!("{name} 의 고친 내용을 저장해 두었습니다."));
+        }
+        true
+    }
+
+    fn ws_open(&mut self, p: PathBuf) {
+        if self.file.as_ref() == Some(&p) {
+            return;
+        }
+        if self.keep_current() {
+            self.open_path(p);
+        }
+    }
+
+    /// 새 파일을 만들어 열고, 바로 이름을 적게 한다
+    fn ws_new_file(&mut self, dir: Option<PathBuf>) {
+        let dir = dir.unwrap_or_else(|| self.ws.clone());
+        let _ = std::fs::create_dir_all(&dir);
+        if !self.keep_current() {
+            return;
+        }
+        let p = workspace::unique_name(&dir, "새 프로그램", "asm");
+        match std::fs::write(&p, workspace::TEMPLATE) {
+            Ok(()) => {
+                self.load_code(workspace::TEMPLATE.to_string(), Some(p.clone()), "새 파일을 만들었습니다. 이름을 적고 Enter 를 누르세요.");
+                self.ws_show = true;
+                self.ws_rescan();
+                self.start_rename(p);
+            }
+            Err(e) => self.note(Kind::Err, None, format!("새 파일을 만들지 못했습니다: {e}")),
+        }
+    }
+
+    fn start_rename(&mut self, p: PathBuf) {
+        self.edit = None;
+        self.ws_buf = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.ws_rename = Some(p);
+        self.ws_first = true;
+        self.ws_err = None;
+        self.ws_show = true;
+    }
+
+    fn finish_rename(&mut self) {
+        let Some(old) = self.ws_rename.clone() else { return };
+        let fail = |a: &mut Self, e: String| {
+            a.ws_err = Some(e);
+            a.ws_first = true;
+        };
+        let name = match workspace::check_name(&self.ws_buf) {
+            Ok(n) => n,
+            Err(e) => return fail(self, e),
+        };
+        let new = old.with_file_name(&name);
+        if new == old {
+            self.ws_rename = None;
+            return;
+        }
+        // 대소문자만 바꾸는 것은 같은 파일이므로 괜찮다
+        if new.exists() && new.to_string_lossy().to_lowercase() != old.to_string_lossy().to_lowercase() {
+            return fail(self, format!("{name} 이(가) 이미 있습니다"));
+        }
+        match std::fs::rename(&old, &new) {
+            Ok(()) => {
+                if self.file.as_ref() == Some(&old) {
+                    workspace::store_last_file(Some(&new));
+                    self.file = Some(new);
+                }
+                self.ws_rename = None;
+                self.ws_err = None;
+                self.ws_rescan();
+                self.note(Kind::Ok, None, format!("이름을 {name} 로 바꿨습니다."));
+            }
+            Err(e) => fail(self, format!("이름을 바꾸지 못했습니다: {e}")),
+        }
+    }
+
+    fn ws_choose(&mut self) {
+        if let Some(d) = rfd::FileDialog::new().set_directory(&self.ws).pick_folder() {
+            workspace::store_dir(&d);
+            self.note(Kind::Info, None, format!("작업 폴더를 {} 로 바꿨습니다.", d.display()));
+            self.ws = d;
+            self.ws_show = true;
+            self.ws_rescan();
         }
     }
 
@@ -1220,6 +1373,17 @@ impl App {
         }
         if k(Modifiers::CTRL, Key::O) {
             self.open_file();
+        }
+        if k(Modifiers::CTRL, Key::N) {
+            self.ws_new_file(None);
+        }
+        if k(Modifiers::CTRL, Key::B) {
+            self.ws_show = !self.ws_show;
+        }
+        if k(Modifiers::NONE, Key::F2)
+            && let Some(f) = self.file.clone()
+        {
+            self.start_rename(f);
         }
         if k(Modifiers::CTRL, Key::F) {
             self.open_find(false);
@@ -1402,6 +1566,11 @@ impl eframe::App for App {
             self.title = title;
         }
 
+        // 탐색기에서 바꾼 파일도 보이게 가끔 목록을 다시 읽는다
+        if self.ws_show && self.ws_scanned.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            self.ws_rescan();
+        }
+
         let p = pal(ui);
         let chrome = Frame::new().fill(p.chrome);
         egui::Panel::top("menu").frame(chrome.inner_margin(Margin::symmetric(4, 1))).show_separator_line(false).show(ui, |ui| self.menu_bar(ui));
@@ -1419,6 +1588,17 @@ impl eframe::App for App {
                 egui::Panel::top("regs").show_separator_line(false).frame(pane).show(ui, |ui| self.registers(ui, p));
                 egui::CentralPanel::default().frame(pane).show(ui, |ui| self.side_pane(ui, p));
             });
+        if self.ws_show {
+            egui::Panel::left("files")
+                .resizable(true)
+                .default_size(210.0)
+                .min_size(140.0)
+                .show_separator_line(false)
+                .frame(chrome.inner_margin(Margin { left: 2, right: 0, top: 2, bottom: 2 }))
+                .show(ui, |ui| {
+                    egui::CentralPanel::default().frame(pane).show(ui, |ui| self.files_pane(ui, p));
+                });
+        }
         let h = ui.available_height();
         egui::Panel::bottom("lower")
             .resizable(true)
@@ -1456,6 +1636,32 @@ fn tool_button(ui: &mut egui::Ui, icon: Icon, col: Color32, enabled: bool, p: Pa
         icons::paint(painter, Rect::from_center_size(rect.center(), vec2(17.0, 17.0)), icon, c);
     }
     resp
+}
+
+/// 작은 아이콘 버튼 (정해진 자리에)
+fn small_button(ui: &mut egui::Ui, rect: Rect, id: impl std::hash::Hash + std::fmt::Debug, icon: Icon, col: Color32, p: Pal) -> Response {
+    let resp = ui.interact(rect, ui.make_persistent_id(id), Sense::click());
+    let painter = ui.painter();
+    if resp.is_pointer_button_down_on() {
+        painter.rect_filled(rect, 2.0, p.sel);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, 2.0, p.hover);
+        painter.rect_stroke(rect, 2.0, Stroke::new(1.0, p.border), egui::StrokeKind::Inside);
+    }
+    icons::paint(painter, Rect::from_center_size(rect.center(), vec2(15.0, 15.0)), icon, col);
+    resp
+}
+
+/// 작업 폴더 창에서 고른 동작
+enum WsAct {
+    Open(PathBuf),
+    New(Option<PathBuf>),
+    Rename(PathBuf),
+    Reveal(PathBuf, bool),
+    Rescan,
+    Choose,
+    Commit,
+    Cancel,
 }
 
 /// 도구 막대 구분선
@@ -1584,6 +1790,9 @@ impl App {
         let may = can || self.dirty;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("파일", |ui| {
+                if ui.add(egui::Button::new("새 파일").shortcut_text("Ctrl+N")).clicked() {
+                    self.ws_new_file(None);
+                }
                 if ui.add(egui::Button::new("열기…").shortcut_text("Ctrl+O")).clicked() {
                     self.open_file();
                 }
@@ -1592,6 +1801,18 @@ impl App {
                 }
                 if ui.add(egui::Button::new("다른 이름으로 저장…").shortcut_text("Ctrl+Shift+S")).clicked() {
                     self.save_file(true);
+                }
+                if ui.add_enabled(self.file.is_some(), egui::Button::new("이름 바꾸기").shortcut_text("F2")).clicked()
+                    && let Some(f) = self.file.clone()
+                {
+                    self.start_rename(f);
+                }
+                ui.separator();
+                if ui.button("작업 폴더 바꾸기…").clicked() {
+                    self.ws_choose();
+                }
+                if ui.button("작업 폴더를 탐색기에서 열기").clicked() {
+                    workspace::reveal(&self.ws, false);
                 }
                 ui.separator();
                 ui.menu_button("예제 열기", |ui| {
@@ -1665,6 +1886,12 @@ impl App {
                 });
             });
             ui.menu_button("보기", |ui| {
+                let mut show = self.ws_show;
+                if ui.add(egui::Button::selectable(show, "작업 폴더 창").shortcut_text("Ctrl+B")).clicked() {
+                    show = !show;
+                }
+                self.ws_show = show;
+                ui.separator();
                 ui.radio_value(&mut self.tab, Tab::Src, "소스 코드");
                 ui.radio_value(&mut self.tab, Tab::Lst, "기계어 목록");
                 ui.radio_value(&mut self.tab, Tab::Help, "명령어 도움말");
@@ -1700,6 +1927,9 @@ impl App {
         let may = can || self.dirty;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
+            if tip(tool_button(ui, Icon::NewFile, IC_SAVE, true, p), "새 파일", "Ctrl+N", "작업 폴더에 새 .asm 파일 만들기").clicked() {
+                self.ws_new_file(None);
+            }
             if tip(tool_button(ui, Icon::Open, IC_FILE, true, p), "열기", "Ctrl+O", ".asm 파일 열기 (창에 끌어다 놓아도 됩니다)").clicked() {
                 self.open_file();
             }
@@ -1801,6 +2031,155 @@ impl App {
                 ui.label(small(format!("{name}{}", if modified { " (수정됨)" } else { "" })));
             });
         });
+    }
+
+    // ── 작업 폴더 창 ──
+    fn files_pane(&mut self, ui: &mut egui::Ui, p: Pal) {
+        let mut one = 0;
+        tab_caption(ui, p, &mut one, &[(0, "작업 폴더", false)]);
+        let mut act: Option<WsAct> = None;
+
+        // 머리 줄: 폴더 이름 + 새 파일 · 새로 고침 · 탐색기
+        let (head, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
+        let painter = ui.painter().clone();
+        painter.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, p.border));
+        let buttons = [
+            (Icon::NewFile, IC_SAVE, "새 파일", "Ctrl+N", WsAct::New(None)),
+            (Icon::Refresh, IC_STEP, "새로 고침", "", WsAct::Rescan),
+            (Icon::Open, IC_FILE, "탐색기에서 열기", "", WsAct::Reveal(self.ws.clone(), false)),
+        ];
+        let mut bx = head.right() - 3.0 - 22.0 * buttons.len() as f32;
+        let name_rect = Rect::from_min_max(pos2(head.left() + 8.0, head.top()), pos2(bx - 4.0, head.bottom()));
+        for (icon, col, title, key, a) in buttons {
+            let r = Rect::from_min_size(pos2(bx, head.center().y - 11.0), vec2(22.0, 22.0));
+            if tip(small_button(ui, r, ("ws_btn", title), icon, col, p), title, key, "").clicked() {
+                act = Some(a);
+            }
+            bx += 22.0;
+        }
+        let folder = self.ws.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.ws.display().to_string());
+        let g = painter.layout_no_wrap(folder, bold(12.5), p.text);
+        painter.with_clip_rect(name_rect).galley(pos2(name_rect.left(), name_rect.center().y - g.size().y / 2.0), g, p.text);
+        let full = self.ws.display().to_string();
+        let hr = ui.interact(name_rect, ui.make_persistent_id("ws_head"), Sense::click());
+        hr.on_hover_text(format!("{full}\n오른쪽 클릭: 작업 폴더 바꾸기")).context_menu(|ui| {
+            if ui.button("작업 폴더 바꾸기…").clicked() {
+                act = Some(WsAct::Choose);
+            }
+            if ui.button("탐색기에서 열기").clicked() {
+                act = Some(WsAct::Reveal(self.ws.clone(), false));
+            }
+        });
+
+        // 파일 목록
+        let files = self.ws_files.clone();
+        let modified = self.code != self.saved_code;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let painter = ui.painter().clone();
+            for e in &files {
+                let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 21.0), Sense::hover());
+                let resp = ui.interact(rect, ui.make_persistent_id(("ws_row", &e.path)), Sense::click());
+                let cur = !e.is_dir && self.file.as_ref() == Some(&e.path);
+                if cur {
+                    painter.rect_filled(rect, 0.0, p.sel);
+                    painter.rect_filled(Rect::from_min_size(rect.min, vec2(2.0, rect.height())), 0.0, p.acc);
+                } else if resp.hovered() {
+                    painter.rect_filled(rect, 0.0, p.hover);
+                }
+                let x = rect.left() + 8.0 + 14.0 * e.depth as f32;
+                let ir = Rect::from_min_size(pos2(x, rect.center().y - 7.5), vec2(15.0, 15.0));
+                if e.is_dir {
+                    icons::paint(&painter, ir, Icon::Open, IC_FILE);
+                } else {
+                    icons::paint(&painter, ir, Icon::File, if cur { p.acc } else { p.weak });
+                }
+                let tx = x + 20.0;
+                if self.ws_rename.as_ref() == Some(&e.path) {
+                    let er = Rect::from_min_max(pos2(tx - 3.0, rect.top() + 1.0), pos2(rect.right() - 4.0, rect.bottom() - 1.0));
+                    match inline_edit(ui, er, &mut self.ws_buf, &mut self.ws_first, &self.ws_err, p) {
+                        Some(true) => act = Some(WsAct::Commit),
+                        Some(false) => act = Some(WsAct::Cancel),
+                        None => {}
+                    }
+                    continue;
+                }
+                let right = rect.right() - if cur && modified { 18.0 } else { 6.0 };
+                let font = if cur { bold(12.5) } else { FontId::proportional(12.5) };
+                let g = painter.layout_no_wrap(e.name.clone(), font, p.text);
+                let clipped = g.size().x > right - tx;
+                painter.with_clip_rect(Rect::from_x_y_ranges(tx..=right, rect.y_range())).galley(pos2(tx, rect.center().y - g.size().y / 2.0), g, p.text);
+                if cur && modified {
+                    painter.circle_filled(pos2(rect.right() - 10.0, rect.center().y), 3.5, p.text);
+                }
+                let resp = if clipped { resp.on_hover_text(&e.name) } else { resp };
+                if e.is_dir {
+                    resp.context_menu(|ui| {
+                        if ui.button("이 폴더에 새 파일").clicked() {
+                            act = Some(WsAct::New(Some(e.path.clone())));
+                        }
+                        if ui.button("탐색기에서 열기").clicked() {
+                            act = Some(WsAct::Reveal(e.path.clone(), false));
+                        }
+                    });
+                } else {
+                    if resp.clicked() {
+                        act = Some(WsAct::Open(e.path.clone()));
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("열기").clicked() {
+                            act = Some(WsAct::Open(e.path.clone()));
+                        }
+                        if ui.add(egui::Button::new("이름 바꾸기").shortcut_text("F2")).clicked() {
+                            act = Some(WsAct::Rename(e.path.clone()));
+                        }
+                        if ui.button("탐색기에서 보기").clicked() {
+                            act = Some(WsAct::Reveal(e.path.clone(), true));
+                        }
+                    });
+                }
+            }
+            if files.iter().all(|e| e.is_dir) {
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("아직 파일이 없습니다. 새 파일(Ctrl+N)을 만들거나, 저장(Ctrl+S)할 때 이 폴더를 고르면 여기에 보입니다.").size(12.0).color(p.weak));
+                });
+            }
+            // 빈 곳 오른쪽 클릭
+            let rest = ui.available_rect_before_wrap();
+            if rest.height() > 4.0 {
+                ui.interact(rest, ui.make_persistent_id("ws_rest"), Sense::click()).context_menu(|ui| {
+                    if ui.button("새 파일").clicked() {
+                        act = Some(WsAct::New(None));
+                    }
+                    if ui.button("새로 고침").clicked() {
+                        act = Some(WsAct::Rescan);
+                    }
+                    if ui.button("작업 폴더 바꾸기…").clicked() {
+                        act = Some(WsAct::Choose);
+                    }
+                    if ui.button("탐색기에서 열기").clicked() {
+                        act = Some(WsAct::Reveal(self.ws.clone(), false));
+                    }
+                });
+            }
+        });
+
+        match act {
+            None => {}
+            Some(WsAct::Open(f)) => self.ws_open(f),
+            Some(WsAct::New(d)) => self.ws_new_file(d),
+            Some(WsAct::Rename(f)) => self.start_rename(f),
+            Some(WsAct::Reveal(f, sel)) => workspace::reveal(&f, sel),
+            Some(WsAct::Rescan) => self.ws_rescan(),
+            Some(WsAct::Choose) => self.ws_choose(),
+            Some(WsAct::Commit) => self.finish_rename(),
+            Some(WsAct::Cancel) => {
+                self.ws_rename = None;
+                self.ws_err = None;
+            }
+        }
     }
 
     // ── 코드 창 ──
@@ -3366,6 +3745,9 @@ fn help(ui: &mut egui::Ui, p: Pal) {
                 ("더블클릭", "레지스터·스택·메모리 값 고치기 (플래그는 한 번 누르면 바뀜)", ""),
                 ("오른쪽 클릭", "메모리·스택 칸에 감시점 걸기 — 값이 바뀌면 실행이 멈춤", ""),
                 ("Ctrl+O / Ctrl+S", "파일 열기 / 저장 (.asm 파일을 창에 끌어다 놓아도 열립니다)", ""),
+                ("Ctrl+N", "작업 폴더에 새 파일 만들기", ""),
+                ("Ctrl+B", "작업 폴더 창 보이기/숨기기", ""),
+                ("F2", "지금 파일 이름 바꾸기", ""),
             ],
         );
         ui.add_space(12.0);
