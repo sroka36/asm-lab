@@ -1,10 +1,12 @@
 //! 화면: 왼쪽은 소스 편집기·기계어 목록·도움말과 출력, 오른쪽은 레지스터·메모리·스택.
 
+use crate::app_icon;
 use crate::asm::{self, AsmError, Program, R8, R16, R32, STACK_LO, STACK_TOP, Sec};
 use crate::hints;
 use crate::cpu::{Cpu, State};
 use crate::examples::{EXAMPLES, HELP};
 use crate::icons::{self, Icon};
+use crate::trace_export;
 use crate::workspace;
 use eframe::egui::{
     self, Align, Align2, Color32, CursorIcon, FontFamily, FontId, Frame, Key, Margin, Modifiers, Rect, Response, RichText, Sense, Shape, Stroke, TextFormat, Theme,
@@ -74,31 +76,9 @@ pub fn run() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// 창 아이콘: 파란 칩 모양을 직접 그린다
+/// 창 아이콘 (exe 파일 아이콘과 같은 그림)
 fn icon() -> egui::IconData {
-    let n = 64usize;
-    let mut px = vec![0u8; n * n * 4];
-    for y in 0..n {
-        for x in 0..n {
-            let (fx, fy) = (x as f32, y as f32);
-            let body = (12.0..52.0).contains(&fx) && (12.0..52.0).contains(&fy);
-            let pin = ((4.0..60.0).contains(&fx) && (12.0..52.0).contains(&fy) || (12.0..52.0).contains(&fx) && (4.0..60.0).contains(&fy))
-                && ((x as i32 - 14) % 8 < 4)
-                && ((y as i32 - 14) % 8 < 4);
-            let dot = (fx - 24.0).powi(2) + (fy - 24.0).powi(2) < 25.0;
-            let c: [u8; 4] = if body && dot {
-                [224, 17, 95, 255]
-            } else if body {
-                [21, 70, 196, 255]
-            } else if pin {
-                [140, 150, 175, 255]
-            } else {
-                [0, 0, 0, 0]
-            };
-            px[(y * n + x) * 4..(y * n + x) * 4 + 4].copy_from_slice(&c);
-        }
-    }
-    egui::IconData { rgba: px, width: n as u32, height: n as u32 }
+    egui::IconData { rgba: app_icon::rgba(64), width: 64, height: 64 }
 }
 
 static HAS_BOLD: OnceLock<bool> = OnceLock::new();
@@ -513,6 +493,10 @@ pub struct App {
     ws_buf: String,
     ws_first: bool,
     ws_err: Option<String>,
+    /// 마지막으로 컴파일한 소스 (그 뒤에 편집해도 실행 기록의 명령어가 어긋나지 않게)
+    built: String,
+    /// 실행 기록을 파일로 저장한 결과 (성공 여부, 글)
+    trace_msg: Option<(bool, String)>,
     title: String,
     #[cfg_attr(not(debug_assertions), allow(dead_code))]
     shot: Option<PathBuf>,
@@ -598,6 +582,8 @@ impl App {
             ws_buf: String::new(),
             ws_first: false,
             ws_err: None,
+            built: String::new(),
+            trace_msg: None,
             title: String::new(),
             #[cfg(debug_assertions)]
             shot: std::env::var_os("ASMLAB_SHOT").map(PathBuf::from),
@@ -673,6 +659,7 @@ impl App {
                     "dirty" => a.code.push_str("; 고침"),
                     "new" => a.ws_new_file(None),
                     "help" => a.tab = Tab::Help,
+                    "export" => a.write_trace(&a.ws.join(arg)),
                     "delete" => a.ws_delete(a.ws.join(arg)),
                     "renameto" => {
                         a.ws_buf = arg.into();
@@ -709,6 +696,8 @@ impl App {
         self.pause_why = None;
         self.edit = None;
         self.dirty = false;
+        self.trace_msg = None;
+        self.built = self.code.clone();
         self.save_last();
         match asm::assemble(&self.code) {
             Err(errs) => {
@@ -817,6 +806,7 @@ impl App {
     fn reset(&mut self) {
         self.stop();
         self.pause_why = None;
+        self.trace_msg = None;
         if self.dirty || self.prog.is_none() {
             self.compile();
         } else {
@@ -1468,6 +1458,12 @@ fn hex8(v: u32) -> String {
 /// 짧은 16진수: 10 보다 작으면 그대로 (10진수와 같으니까)
 fn hx(v: u32) -> String {
     if v < 10 { v.to_string() } else { format!("0x{v:X}") }
+}
+
+/// 소스 한 줄에서 주석과 앞 라벨을 뺀 명령어 부분
+fn ins_text<'a>(lines: &[&'a str], l: usize) -> &'a str {
+    let src = asm::strip_comment(lines.get(l).copied().unwrap_or("")).trim();
+    asm::leading_label(src).map(|(_, r)| r).unwrap_or(src).trim()
 }
 
 /// 글자 위치 → 바이트 위치
@@ -3121,16 +3117,95 @@ impl App {
         job
     }
 
+    /// 실행 기록 첫 줄의 단계 번호 - 1 (오래되어 버린 단계 수)
+    fn trace_base(&self) -> u64 {
+        let c = &self.cpu;
+        (c.steps + (c.state == State::Fault) as u64).saturating_sub(c.hist.len() as u64)
+    }
+
+    fn trace_rows(&self) -> Vec<trace_export::Row> {
+        let c = &self.cpu;
+        let base = self.trace_base();
+        let lines: Vec<&str> = self.built.split('\n').collect();
+        let font = FontId::monospace(13.0);
+        (0..c.hist.len())
+            .map(|i| {
+                let rec = &c.hist[i];
+                let (r, f) = c.hist.get(i + 1).map(|n| (n.r, n.f)).unwrap_or((c.r, c.f));
+                let line = self.prog.as_ref().and_then(|pr| pr.at.get(&rec.eip)).map(|x| x.line);
+                trace_export::Row {
+                    step: base + i as u64 + 1,
+                    addr: rec.eip,
+                    line: line.map(|l| l + 1),
+                    ins: line.map(|l| ins_text(&lines, l).to_string()).unwrap_or_default(),
+                    effect: self.trace_effects(i, &font, pal_of(false)).text.to_string(),
+                    r,
+                    f,
+                }
+            })
+            .collect()
+    }
+
+    /// 실행 기록을 파일로 저장할 곳을 묻고 저장한다
+    fn export_trace(&mut self, csv: bool) {
+        let dir = self.file.as_ref().and_then(|f| f.parent()).map(|d| d.to_path_buf()).unwrap_or_else(|| self.ws.clone());
+        let stem = self.file.as_ref().and_then(|f| f.file_stem()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "program".into());
+        let (kind, ext) = if csv { ("CSV (엑셀)", "csv") } else { ("텍스트", "txt") };
+        if let Some(p) = rfd::FileDialog::new().add_filter(kind, &[ext]).set_directory(dir).set_file_name(format!("{stem} 실행 기록.{ext}")).save_file() {
+            self.write_trace(&p);
+        }
+    }
+
+    /// 확장자가 csv 면 CSV, 아니면 텍스트로 쓴다
+    fn write_trace(&mut self, p: &std::path::Path) {
+        let rows = self.trace_rows();
+        let body = if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+            trace_export::csv(&rows)
+        } else {
+            let name = self.file.as_ref().and_then(|f| f.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "제목 없음".into());
+            trace_export::text(&name, &rows)
+        };
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        self.trace_msg = Some(match std::fs::write(p, body) {
+            Ok(()) => (true, format!("{name} 에 {}단계를 저장했습니다", rows.len())),
+            Err(e) => (false, format!("{name} 을(를) 저장하지 못했습니다: {e}")),
+        });
+        self.ws_rescan();
+    }
+
     /// 실행 기록: 한 단계마다 무엇이 어떻게 바뀌었는지
     fn trace(&mut self, ui: &mut egui::Ui, p: Pal) {
-        let c = &self.cpu;
-        let n = c.hist.len();
+        let n = self.cpu.hist.len();
         if self.prog.is_none() || n == 0 {
             Frame::new().inner_margin(10).show(ui, |ui| {
                 ui.label(RichText::new("한 단계(F11)나 실행(F5)을 하면, 명령어마다 바뀐 레지스터·메모리·플래그가 여기에 한 줄씩 쌓입니다.").color(p.weak));
             });
             return;
         }
+        // 파일로 저장하기
+        let mut export = None;
+        Frame::new().inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 4 }).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.add_enabled_ui(!self.running, |ui| {
+                    if ui.button("텍스트로 저장…").on_hover_text("화면과 같은 표를 .txt 파일로 저장합니다").clicked() {
+                        export = Some(false);
+                    }
+                    if ui.button("CSV로 저장…").on_hover_text("엑셀에서 열 수 있는 .csv 파일로 저장합니다\n단계마다 레지스터와 플래그 값도 모두 들어갑니다").clicked() {
+                        export = Some(true);
+                    }
+                });
+                tool_sep(ui, p);
+                match &self.trace_msg {
+                    Some((ok, t)) => ui.add(egui::Label::new(RichText::new(t).color(if *ok { p.ok } else { p.err })).truncate()),
+                    None => ui.label(RichText::new(format!("{n}단계")).color(p.weak)),
+                };
+            });
+        });
+        if let Some(csv) = export {
+            self.export_trace(csv);
+        }
+        let c = &self.cpu;
         let font = FontId::monospace(13.0);
         let cw = ui.fonts_mut(|f| f.glyph_width(&font, '0'));
         let rh = ui.fonts_mut(|f| f.row_height(&font)) + 3.0;
@@ -3138,9 +3213,8 @@ impl App {
         let x_ins = x_addr + 10.0 * cw;
         let x_eff = x_ins + 26.0 * cw;
         table_head(ui, p, &[(x_no, "단계"), (x_addr, "주소"), (x_ins, "명령어"), (x_eff, "바뀐 것")]);
-        let faulted = (c.state == State::Fault) as u64;
-        let base = (c.steps + faulted).saturating_sub(n as u64);
-        let lines: Vec<&str> = self.code.split('\n').collect();
+        let base = self.trace_base();
+        let lines: Vec<&str> = self.built.split('\n').collect();
         let mut act = None;
         ui.spacing_mut().item_spacing.y = 0.0;
         egui::ScrollArea::both().id_salt("trace").auto_shrink([false, false]).stick_to_bottom(true).show_rows(ui, rh, n, |ui, range| {
@@ -3164,10 +3238,8 @@ impl App {
                 painter.text(at(x_addr), Align2::LEFT_CENTER, hex8(rec.eip), font.clone(), p.weak);
                 let line = self.prog.as_ref().and_then(|pr| pr.at.get(&rec.eip)).map(|i| i.line);
                 if let Some(l) = line {
-                    let src = asm::strip_comment(lines.get(l).copied().unwrap_or("")).trim();
-                    let src = asm::leading_label(src).map(|(_, r)| r).unwrap_or(src);
                     let mut job = LayoutJob::default();
-                    highlight_line(&mut job, src, &font, p);
+                    highlight_line(&mut job, ins_text(&lines, l), &font, p);
                     let g = painter.layout_job(job);
                     let clip = Rect::from_min_max(pos2(rect.left() + x_ins, rect.top()), pos2(rect.left() + x_eff - 2.0 * cw, rect.bottom()));
                     painter.with_clip_rect(clip.intersect(painter.clip_rect())).galley(pos2(clip.left(), cy - g.size().y / 2.0), g, p.text);
